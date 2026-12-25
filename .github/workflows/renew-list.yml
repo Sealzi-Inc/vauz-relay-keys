@@ -1,0 +1,110 @@
+name: Renew the list
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: write
+
+concurrency:
+  group: renew-list
+  cancel-in-progress: false
+
+jobs:
+  renew:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+
+      - name: Fetch the tool and check it
+        env:
+          TOOL_URL: ${{ secrets.TOOL_URL }}
+          TOOL_SHA256: ${{ secrets.TOOL_SHA256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --output "$RUNNER_TEMP/bin/tool" "$TOOL_URL"
+          echo "$TOOL_SHA256  $RUNNER_TEMP/bin/tool" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/bin/tool"
+          sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+
+      - name: Fetch the published list
+        env:
+          LIST_HOST: ${{ secrets.LIST_HOST }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/published"
+          for f in keys.json keys.json.minisig; do
+            curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 \
+              --output "$RUNNER_TEMP/published/$f" "https://$LIST_HOST/v1/$f"
+          done
+
+      - name: Renew the list
+        run: |
+          set -euo pipefail
+          tool="$RUNNER_TEMP/bin/tool"
+          mkdir -p "$RUNNER_TEMP/new"
+          "$tool" renew-list keys.json keys.json.minisig \
+            "$RUNNER_TEMP/published/keys.json" "$RUNNER_TEMP/published/keys.json.minisig" \
+            > "$RUNNER_TEMP/new/keys.json"
+          "$tool" list-digest "$RUNNER_TEMP/new/keys.json" "$RUNNER_TEMP/new/digest.bin"
+
+      - name: Prepare
+        env:
+          AWS_ROLE_ID: ${{ secrets.AWS_ROLE_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$AWS_ROLE_ID" =~ ^AROA[A-Z0-9]+$ ]] || exit 1
+          echo "::add-mask::$AWS_ROLE_ID"
+
+      - name: Sign in
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ secrets.AWS_ROLE_NAME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          role-session-name: renew-list
+          mask-aws-account-id: true
+
+      - name: Sign twice and check
+        env:
+          KMS_KEY_ARN: ${{ secrets.KMS_KEY_ARN }}
+        run: |
+          set -euo pipefail
+          tool="$RUNNER_TEMP/bin/tool"
+          new="$RUNNER_TEMP/new"
+          day="$(date -u +%F)"
+          sign() {
+            aws kms sign --key-id "$KMS_KEY_ARN" --signing-algorithm ED25519_SHA_512 \
+              --message-type RAW --message "fileb://$1" --output text --query Signature \
+              | base64 --decode > "$2"
+          }
+          sign "$new/digest.bin" "$new/signature.bin"
+          "$tool" list-global "$new/signature.bin" "$day" "$new/global.bin"
+          sign "$new/global.bin" "$new/global-signature.bin"
+          "$tool" list-signature "$new/keys.json" "$new/signature.bin" \
+            "$new/global-signature.bin" "$day" "$new/keys.json.minisig"
+          printf 'untrusted comment: list key\n%s\n' "$("$tool" list-key)" > "$new/list.pub"
+          minisign -V -q -p "$new/list.pub" -m "$new/keys.json" -x "$new/keys.json.minisig"
+          before="$(jq -er .generation keys.json)"
+          after="$(jq -er .generation "$new/keys.json")"
+          test -n "$before"
+          test "$before" = "$after"
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/new/keys.json.minisig" keys.json.minisig
+          cp "$RUNNER_TEMP/new/keys.json" keys.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add keys.json keys.json.minisig
+          git commit --quiet -m "Renew the list, $(date -u +%F)"
+          git push origin HEAD:main
